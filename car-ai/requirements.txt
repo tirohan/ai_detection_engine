@@ -1,0 +1,47 @@
+# Web Framework
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+
+# Database
+motor==3.3.2
+pymongo==4.6.0
+
+# Data Validation
+pydantic==2.5.0
+pydantic-settings==2.1.0
+
+# File Upload
+python-multipart==0.0.6
+
+# Authentication
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+
+# Logging and Monitoring
+structlog==23.2.0
+prometheus-client==0.19.0
+
+# Image Processing
+Pillow==10.1.0
+opencv-python==4.8.1.78
+
+# AI Integration
+google-generativeai==0.3.2
+
+# HTTP Client
+httpx==0.25.2
+
+# File Operations
+aiofiles==23.2.0
+
+# Environment
+python-dotenv==1.0.0
+
+# Development and Testing Dependencies (optional)
+pytest==7.4.3
+pytest-asyncio==0.21.1
+pytest-cov==4.1.0
+black==23.11.0
+isort==5.12.0
+flake8==6.1.0
+mypy==1.7.1
