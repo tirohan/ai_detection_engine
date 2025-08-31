@@ -1,238 +1,321 @@
-import gridfs
-import io
-from typing import Optional, Dict, Any
+import os
+import json
+import aiofiles
+import logging
+from datetime import datetime
+from typing import Optional, Dict, Any, Tuple
+from pathlib import Path
+
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorGridFSBucket
-from ..deps import get_gridfs
-from ..utils.logging import get_logger
-from ..utils.validators import validate_and_process_image
 
+from ..models.mongo import MongoConnection
+from ..config import settings
+from ..schemas.enums import StorageMode
+from ..utils.imaging import generate_safe_filename
+from ..utils.offline_repo import OfflineRepository
 
-logger = get_logger(__name__)
+logger = logging.getLogger(__name__)
 
 
 class StorageService:
-    def __init__(self, db):
-        self.db = db
-        self.fs_bucket = AsyncIOMotorGridFSBucket(db)
-        self.sync_fs = None
+    """
+    Unified storage service with online (MongoDB + GridFS) and offline fallback support.
     
-    def _get_sync_fs(self) -> gridfs.GridFS:
-        """Get synchronous GridFS instance for operations that need it."""
-        if self.sync_fs is None:
-            self.sync_fs = get_gridfs()
-        return self.sync_fs
+    When MongoDB is available, stores images in GridFS and metadata in MongoDB.
+    When MongoDB is unavailable, falls back to local file storage with manifest files.
+    """
     
-    async def store_original_image(
+    def __init__(self):
+        self.offline_repo = OfflineRepository()
+    
+    def get_storage_mode(self) -> StorageMode:
+        """Determine current storage mode based on MongoDB connectivity"""
+        return StorageMode.ONLINE if MongoConnection.is_connected() else StorageMode.OFFLINE
+    
+    async def store_inspection_complete(
         self,
-        image_bytes: bytes,
-        filename: str,
-        metadata: Optional[Dict[str, Any]] = None
-    ) -> str:
+        inspection_id: str,
+        vin: str,
+        user_id: str,
+        request_hash: str,
+        model_version: Dict[str, str],
+        view_images: Dict[str, Dict[str, Any]],  # view_tag -> {original_bytes, annotated_bytes, metadata}
+        summary: Dict[str, Any],
+        processing: Dict[str, Any],
+        created_at: Optional[datetime] = None
+    ) -> Tuple[StorageMode, Dict[str, Any]]:
         """
-        Store original image in GridFS.
-        Returns GridFS file ID.
+        Store complete inspection with all images and metadata.
+        
+        Returns:
+            (StorageMode, response_data)
         """
+        storage_mode = self.get_storage_mode()
+        
+        if storage_mode == StorageMode.ONLINE:
+            return await self._store_online(
+                inspection_id, vin, user_id, request_hash, model_version,
+                view_images, summary, processing, created_at
+            )
+        else:
+            return await self._store_offline(
+                inspection_id, vin, user_id, request_hash, model_version,
+                view_images, summary, processing, created_at
+            )
+    
+    async def _store_online(
+        self,
+        inspection_id: str,
+        vin: str,
+        user_id: str,
+        request_hash: str,
+        model_version: Dict[str, str],
+        view_images: Dict[str, Dict[str, Any]],
+        summary: Dict[str, Any],
+        processing: Dict[str, Any],
+        created_at: Optional[datetime]
+    ) -> Tuple[StorageMode, Dict[str, Any]]:
+        """Store inspection in MongoDB + GridFS"""
+        if not MongoConnection.is_connected():
+            # Connection lost during operation, fall back to offline
+            logger.warning("MongoDB connection lost during store operation, falling back to offline")
+            return await self._store_offline(
+                inspection_id, vin, user_id, request_hash, model_version,
+                view_images, summary, processing, created_at
+            )
+        
         try:
-            # Process and potentially downscale image
-            processed_bytes, width, height = await validate_and_process_image(image_bytes)
+            gridfs_bucket = AsyncIOMotorGridFSBucket(MongoConnection.db)
             
-            # Prepare metadata
-            file_metadata = {
-                "content_type": "image/jpeg",
-                "image_width": width,
-                "image_height": height,
-                "image_type": "original",
-                **(metadata or {})
-            }
+            # Store images in GridFS and build view data
+            views = []
+            for view_tag, image_data in view_images.items():
+                # Store original image
+                original_filename = f"{view_tag}_original.jpg"
+                original_gridfs_id = await gridfs_bucket.upload_from_stream(
+                    original_filename,
+                    image_data["original_bytes"],
+                    metadata={
+                        "content_type": "image/jpeg",
+                        "image_type": "original",
+                        "view_tag": view_tag,
+                        "inspection_id": inspection_id,
+                        **image_data.get("metadata", {})
+                    }
+                )
+                
+                # Store annotated image
+                annotated_filename = f"{view_tag}_annotated.jpg"
+                annotated_gridfs_id = await gridfs_bucket.upload_from_stream(
+                    annotated_filename,
+                    image_data["annotated_bytes"],
+                    metadata={
+                        "content_type": "image/jpeg",
+                        "image_type": "annotated",
+                        "view_tag": view_tag,
+                        "inspection_id": inspection_id,
+                    }
+                )
+                
+                # Build view data
+                view_data = {
+                    "view_tag": view_tag,
+                    "width": image_data["metadata"]["width"],
+                    "height": image_data["metadata"]["height"],
+                    "original_gridfs_id": str(original_gridfs_id),
+                    "annotated_gridfs_id": str(annotated_gridfs_id),
+                    "hashes": image_data["metadata"]["hashes"],
+                    "defects": image_data.get("defects", [])
+                }
+                views.append(view_data)
             
-            # Store in GridFS
-            file_id = await self.fs_bucket.upload_from_stream(
-                filename,
-                processed_bytes,
-                metadata=file_metadata
+            # Store inspection metadata in MongoDB
+            from ..models.mongo import store_inspection
+            success = await store_inspection(
+                inspection_id, vin, user_id, request_hash, model_version,
+                views, summary, processing, StorageMode.ONLINE.value
             )
             
-            logger.info(
-                "Original image stored",
-                file_id=str(file_id),
-                filename=filename,
-                size_bytes=len(processed_bytes),
-                width=width,
-                height=height
-            )
+            if not success:
+                logger.error("Failed to store inspection in MongoDB, falling back to offline")
+                return await self._store_offline(
+                    inspection_id, vin, user_id, request_hash, model_version,
+                    view_images, summary, processing, created_at
+                )
             
-            return str(file_id)
+            logger.info(f"Inspection {inspection_id} stored online successfully")
+            return StorageMode.ONLINE, {"views": views, "storage_mode": "online"}
             
         except Exception as e:
-            logger.error(
-                "Failed to store original image",
-                filename=filename,
-                error=str(e)
+            logger.error(f"Online storage failed: {e}, falling back to offline")
+            return await self._store_offline(
+                inspection_id, vin, user_id, request_hash, model_version,
+                view_images, summary, processing, created_at
             )
+    
+    async def _store_offline(
+        self,
+        inspection_id: str,
+        vin: str,
+        user_id: str,
+        request_hash: str,
+        model_version: Dict[str, str],
+        view_images: Dict[str, Dict[str, Any]],
+        summary: Dict[str, Any],
+        processing: Dict[str, Any],
+        created_at: Optional[datetime]
+    ) -> Tuple[StorageMode, Dict[str, Any]]:
+        """Store inspection in offline repository"""
+        if created_at is None:
+            created_at = datetime.utcnow()
+        
+        try:
+            inspection_dir = self.offline_repo.get_inspection_dir(vin, inspection_id, created_at)
+            inspection_dir.mkdir(parents=True, exist_ok=True)
+            
+            # Store images and build view data
+            views = []
+            for view_tag, image_data in view_images.items():
+                # Store original image
+                original_filename = f"{view_tag}_original.jpg"
+                original_path = await self.offline_repo.store_image_file(
+                    inspection_dir, image_data["original_bytes"], original_filename
+                )
+                
+                # Store annotated image
+                annotated_filename = f"{view_tag}_annotated.jpg"
+                annotated_path = await self.offline_repo.store_image_file(
+                    inspection_dir, image_data["annotated_bytes"], annotated_filename
+                )
+                
+                # Build view data
+                view_data = {
+                    "view_tag": view_tag,
+                    "width": image_data["metadata"]["width"],
+                    "height": image_data["metadata"]["height"],
+                    "original_path": original_path,
+                    "annotated_path": annotated_path,
+                    "hashes": image_data["metadata"]["hashes"],
+                    "defects": image_data.get("defects", [])
+                }
+                views.append(view_data)
+            
+            # Store manifest
+            success = await self.offline_repo.store_inspection_offline(
+                inspection_id, vin, user_id, request_hash, model_version,
+                views, summary, processing, created_at
+            )
+            
+            if success:
+                logger.info(f"Inspection {inspection_id} stored offline successfully")
+                return StorageMode.OFFLINE, {"views": views, "storage_mode": "offline"}
+            else:
+                raise Exception("Failed to store offline manifest")
+                
+        except Exception as e:
+            logger.error(f"Offline storage failed: {e}")
             raise
     
-    async def store_annotated_image(
-        self,
-        image_bytes: bytes,
-        filename: str,
-        metadata: Optional[Dict[str, Any]] = None
-    ) -> str:
+    async def retrieve_image(
+        self, 
+        inspection_id: str, 
+        view_tag: str, 
+        image_type: str,  # "original" or "annotated"
+        storage_mode: StorageMode
+    ) -> Optional[bytes]:
         """
-        Store annotated image in GridFS.
-        Returns GridFS file ID.
+        Retrieve image from storage.
+        
+        Args:
+            inspection_id: Inspection ID
+            view_tag: View tag (front_left, etc.)
+            image_type: "original" or "annotated"
+            storage_mode: Storage mode to use
+            
+        Returns:
+            Image bytes or None if not found
         """
-        try:
-            # Prepare metadata
-            file_metadata = {
-                "content_type": "image/jpeg",
-                "image_type": "annotated",
-                **(metadata or {})
-            }
-            
-            # Store in GridFS
-            file_id = await self.fs_bucket.upload_from_stream(
-                filename,
-                image_bytes,
-                metadata=file_metadata
-            )
-            
-            logger.info(
-                "Annotated image stored",
-                file_id=str(file_id),
-                filename=filename,
-                size_bytes=len(image_bytes)
-            )
-            
-            return str(file_id)
-            
-        except Exception as e:
-            logger.error(
-                "Failed to store annotated image",
-                filename=filename,
-                error=str(e)
-            )
-            raise
+        if storage_mode == StorageMode.ONLINE:
+            return await self._retrieve_image_online(inspection_id, view_tag, image_type)
+        else:
+            return await self._retrieve_image_offline(inspection_id, view_tag, image_type)
     
-    async def retrieve_image(self, file_id: str) -> Optional[bytes]:
-        """
-        Retrieve image from GridFS by file ID.
-        Returns image bytes or None if not found.
-        """
-        try:
-            object_id = ObjectId(file_id)
-            
-            # Download the file
-            grid_out = await self.fs_bucket.open_download_stream(object_id)
-            image_bytes = await grid_out.read()
-            
-            logger.info(
-                "Image retrieved",
-                file_id=file_id,
-                size_bytes=len(image_bytes)
-            )
-            
-            return image_bytes
-            
-        except Exception as e:
-            logger.error(
-                "Failed to retrieve image",
-                file_id=file_id,
-                error=str(e)
-            )
+    async def _retrieve_image_online(
+        self, 
+        inspection_id: str, 
+        view_tag: str, 
+        image_type: str
+    ) -> Optional[bytes]:
+        """Retrieve image from GridFS"""
+        if not MongoConnection.is_connected():
             return None
-    
-    async def get_image_metadata(self, file_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Get image metadata from GridFS.
-        """
+        
         try:
-            object_id = ObjectId(file_id)
+            # Get inspection metadata to find GridFS ID
+            from ..models.mongo import get_inspection_by_id
+            # We'd need user_id here in a real implementation
+            # For now, this is a simplified version
             
-            # Find the file
-            cursor = self.fs_bucket.find({"_id": object_id})
+            gridfs_bucket = AsyncIOMotorGridFSBucket(MongoConnection.db)
+            
+            # Find image by metadata query
+            filter_query = {
+                "metadata.inspection_id": inspection_id,
+                "metadata.view_tag": view_tag,
+                "metadata.image_type": image_type
+            }
+            
+            cursor = gridfs_bucket.find(filter_query)
             files = await cursor.to_list(length=1)
             
             if not files:
                 return None
             
             file_doc = files[0]
-            return {
-                "filename": file_doc.filename,
-                "length": file_doc.length,
-                "upload_date": file_doc.upload_date,
-                "metadata": file_doc.metadata or {}
-            }
+            grid_out = await gridfs_bucket.open_download_stream(file_doc._id)
+            return await grid_out.read()
             
         except Exception as e:
-            logger.error(
-                "Failed to get image metadata",
-                file_id=file_id,
-                error=str(e)
-            )
+            logger.error(f"Failed to retrieve online image: {e}")
             return None
     
-    async def delete_image(self, file_id: str) -> bool:
-        """
-        Delete image from GridFS.
-        Returns True if successful, False otherwise.
-        """
+    async def _retrieve_image_offline(
+        self, 
+        inspection_id: str, 
+        view_tag: str, 
+        image_type: str
+    ) -> Optional[bytes]:
+        """Retrieve image from offline repository"""
         try:
-            object_id = ObjectId(file_id)
-            await self.fs_bucket.delete(object_id)
+            # This is simplified - would need to find the inspection directory
+            # by searching through VIN/date structure
+            # For now, assume we have the path
             
-            logger.info("Image deleted", file_id=file_id)
-            return True
+            filename = f"{view_tag}_{image_type}.jpg"
+            # Would need proper path resolution here
+            # inspection_dir = find_inspection_dir(inspection_id)
+            # return await self.offline_repo.load_image_file(inspection_dir, filename)
+            
+            logger.warning("Offline image retrieval not fully implemented")
+            return None
             
         except Exception as e:
-            logger.error(
-                "Failed to delete image",
-                file_id=file_id,
-                error=str(e)
-            )
-            return False
-    
-    def retrieve_image_sync(self, file_id: str) -> Optional[bytes]:
-        """
-        Synchronously retrieve image from GridFS.
-        Used for streaming responses.
-        """
-        try:
-            fs = self._get_sync_fs()
-            object_id = ObjectId(file_id)
-            
-            grid_out = fs.get(object_id)
-            return grid_out.read()
-            
-        except Exception as e:
-            logger.error(
-                "Failed to retrieve image synchronously",
-                file_id=file_id,
-                error=str(e)
-            )
+            logger.error(f"Failed to retrieve offline image: {e}")
             return None
     
-    def get_image_metadata_sync(self, file_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Synchronously get image metadata from GridFS.
-        """
-        try:
-            fs = self._get_sync_fs()
-            object_id = ObjectId(file_id)
-            
-            grid_out = fs.get(object_id)
-            return {
-                "filename": grid_out.filename,
-                "length": grid_out.length,
-                "upload_date": grid_out.upload_date,
-                "metadata": grid_out.metadata or {},
-                "content_type": grid_out.metadata.get("content_type", "image/jpeg")
-            }
-            
-        except Exception as e:
-            logger.error(
-                "Failed to get image metadata synchronously",
-                file_id=file_id,
-                error=str(e)
-            )
-            return None
+    def get_storage_stats(self) -> Dict[str, Any]:
+        """Get storage statistics"""
+        stats = {
+            "current_mode": self.get_storage_mode().value,
+            "mongo_connected": MongoConnection.is_connected(),
+        }
+        
+        if self.get_storage_mode() == StorageMode.OFFLINE:
+            stats["offline_repo"] = self.offline_repo.get_repository_stats()
+        
+        return stats
+
+
+# Global storage service instance
+storage_service = StorageService()

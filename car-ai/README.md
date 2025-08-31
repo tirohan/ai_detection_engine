@@ -1,56 +1,101 @@
-# Car AI Damage Detection Service
+# 🚗 Car AI Damage Detection Service
 
-A production-grade Car Exterior AI Damage Detection web service using Google Gemini 2.5 Flash (vision). Detects 16 defect classes across 5 vehicle views, draws bounding boxes, stores annotated images, and provides comprehensive damage analysis.
+A production-grade FastAPI service for automated car damage detection using Google Gemini 2.5 Flash vision model with two-phase detection, offline fallback, and comprehensive observability.
 
-## Features
+## 🌟 Features
 
-- **AI-Powered Detection**: Google Gemini 2.5 Flash vision model for accurate damage detection
-- **16 Defect Classes**: Comprehensive coverage of common car exterior damage
-- **5-View Analysis**: Front-left, front-right, side-left, side-right, and rear views
-- **Damage Severity Assessment**: Minor, moderate, severe classification with aggregation
-- **Image Annotation**: Automatic bounding box drawing with severity-based color coding
-- **Secure Storage**: GridFS-based image storage with metadata
-- **JWT Authentication**: Secure API access with user management
-- **Production Ready**: Docker containerization, monitoring, logging, and testing
+### Core Detection Engine
+- **Two-Phase VLM Detection**: Propose phase (high recall) → Heuristic validation → Referee phase (high precision)
+- **16 Defect Classes**: Comprehensive damage type detection (dent, scratch, glass_crack, rust, etc.)
+- **20 Panel Areas**: Precise localization across all car panels
+- **Deterministic Severity Scoring**: Overrides LLM inconsistencies with area-based calculations
 
-## Quick Start
+### Production Features
+- **Hybrid Storage**: MongoDB+GridFS with automatic offline fallback
+- **Idempotency**: Request hashing + optional Idempotency-Key header
+- **JWT Authentication**: JWKS support with scope-based authorization
+- **Input Hardening**: Size limits, EXIF stripping, aspect ratio validation
+- **Comprehensive Observability**: Prometheus metrics, structured logging, health checks
+
+### Reliability & Performance
+- **Graceful Degradation**: Continues operation when MongoDB is unavailable
+- **Offline Repository**: File-based storage with sync CLI for later upload
+- **Rate Limiting**: Nginx-based protection with burst handling
+- **Load Balancing**: Multi-container deployment ready
+
+## 🏗️ Architecture
+
+```
+┌─────────────────┐    ┌──────────────────┐    ┌─────────────────┐
+│   Client App    │───▶│   Nginx Proxy    │───▶│  FastAPI App    │
+└─────────────────┘    └──────────────────┘    └─────────────────┘
+                                                         │
+                       ┌─────────────────────────────────┼─────────────────┐
+                       │                                 │                 │
+                       ▼                                 ▼                 ▼
+              ┌─────────────────┐              ┌─────────────────┐ ┌─────────────┐
+              │   MongoDB +     │              │ Gemini 2.5 Flash│ │ Offline Repo│
+              │    GridFS       │              │   Vision API    │ │(File-based) │
+              └─────────────────┘              └─────────────────┘ └─────────────┘
+                       │                                                   │
+                       │                              ┌────────────────────┘
+                       │                              │
+                       ▼                              ▼
+              ┌─────────────────┐              ┌─────────────────┐
+              │   Prometheus    │              │   Sync CLI      │
+              │   + Grafana     │              │   (Manual)      │
+              └─────────────────┘              └─────────────────┘
+```
+
+## 🚀 Quick Start
 
 ### Prerequisites
 
-- Docker and Docker Compose
-- Google Gemini API key
+- Docker & Docker Compose
+- Google AI API key (Gemini 2.5 Flash)
+- 8GB+ RAM recommended
 
-### Environment Setup
+### 1. Clone and Configure
 
-1. Clone the repository and navigate to the car-ai directory
-2. Copy environment template:
-   ```bash
-   cp .env.example .env
-   ```
-3. Edit `.env` file with your configuration:
-   ```bash
-   GEMINI_API_KEY=your-gemini-api-key-here
-   JWT_SECRET=your-jwt-secret-here
-   ```
-
-### Docker Deployment
-
-Start all services:
 ```bash
-docker-compose up -d
+git clone <repository-url>
+cd car-ai
+cp .env.example .env
 ```
 
-This will start:
-- API service on port 8080
-- MongoDB on port 27017  
-- Prometheus on port 9090
+Edit `.env`:
+```env
+GEMINI_API_KEY=your_gemini_api_key_here
+JWT_SECRET=your_jwt_secret_key
+MONGO_URI=mongodb://mongo:27017
+MONGO_DB=car_ai_dev
+```
 
-### API Documentation
+### 2. Start Services
 
-Once running, visit:
-- API Documentation: http://localhost:8080/docs
-- Health Check: http://localhost:8080/healthz
-- Metrics: http://localhost:8080/metrics
+```bash
+# Development
+docker-compose up -d
+
+# Production
+docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+```
+
+### 3. Verify Installation
+
+```bash
+curl http://localhost/healthz
+```
+
+Expected response:
+```json
+{
+  "status": "healthy",
+  "model": "gemini-2.5-flash",
+  "storage": "online",
+  "timestamp": "2024-01-01T12:00:00Z"
+}
+```
 
 ## API Usage Examples
 

@@ -1,193 +1,353 @@
 import json
 import hashlib
 import asyncio
-from typing import Optional, Dict, Any
+import time
+import logging
+from typing import Optional, Dict, Any, List
+from io import BytesIO
+
 import google.generativeai as genai
 from PIL import Image
-import io
+
 from ..config import settings
-from ..schemas.inspections import GeminiDetectionResult
-from ..utils.logging import get_logger
-from ..telemetry import gemini_api_duration
-import time
+from ..schemas.detection import Phase1Response, Phase2Response, Phase1Defect, Phase2Defect
+from ..schemas.enums import DefectClass, Panel, ViewTag, Severity
+from ..utils.hashing import compute_prompt_hash
+
+logger = logging.getLogger(__name__)
 
 
-logger = get_logger(__name__)
-
-
-class GeminiClient:
+class GeminiTwoPhaseClient:
+    """Two-phase Gemini Vision client for car damage detection"""
+    
     def __init__(self):
         genai.configure(api_key=settings.gemini_api_key)
         self.model = genai.GenerativeModel(settings.gemini_model)
-        self.prompt_template = self._get_detection_prompt()
-        self.prompt_hash = hashlib.sha256(self.prompt_template.encode()).hexdigest()[:12]
-    
-    def _get_detection_prompt(self) -> str:
-        return '''You are a strict visual inspector for car exterior damage.
-VIN: {vin}. View: {view_tag}.
-Return STRICT JSON only.
-
-Detect exactly these 16 classes:
-["dent","scratch","stone_chip","door_damage","glass_crack","hole",
- "scuff_paint_transfer","paint_chip","ding","clearcoat_peel",
- "sill_rocker_damage","crease","fading","hail_pockmarks","oxidation",
- "reverse_camera_crack"]
-
-For each detection return:
-- class (one of 16)
-- confidence [0..1]
-- bbox [x,y,w,h] pixels (original resolution)
-- severity {"minor","moderate","severe"} with these rubrics:
-  dent: ≤20mm shallow=minor; 20–60mm or curvature change=moderate; crease/deformation=severe
-  scratch: ≤20mm=minor; 20–60mm or through paint=moderate; >60mm/substrate visible=severe
-  stone_chip/paint_chip: ≤5mm=minor; 6–15mm=moderate; >15mm/edge-critical=severe
-  glass_crack: ≤25mm hairline=minor; >25mm/branching=moderate; in driver sweep/multi-zone=severe
-  hole: ≤5mm=minor; 6–15mm=moderate; >15mm/structural=severe
-  scuff_paint_transfer: light removable=minor; repaint likely=moderate; deep abrasion=severe
-  door_damage: cosmetic only=minor; panel/edge repair=moderate; function impaired=severe
-  (others: best-judgment mapping)
-
-- panel one of:
-["front_bumper","rear_bumper","hood","roof","trunk",
- "door_front_left","door_front_right","door_rear_left","door_rear_right",
- "fender_fl","fender_fr","fender_rl","fender_rr",
- "sill_rocker","windshield","window_fl","window_fr","window_rl","window_rr",
- "camera_module","other"]
-
-- reasoning: concise evidence (<=25 words)
-
-Also return "reasoning_image" (<=25 words) summarizing this image.
-
-Output STRICT JSON:
-{
-  "image_width": W,
-  "image_height": H,
-  "defects":[
-    {"class":"scratch","confidence":0.87,"bbox":[x,y,w,h],
-     "severity":"moderate","panel":"door_front_left",
-     "reasoning":"linear groove, edges expose primer, ~40mm"}
-  ],
-  "reasoning_image":"one moderate scratch on left front door; no cracks"
-}
-If none: {"image_width":W,"image_height":H,"defects":[],"reasoning_image":"no clear defects"}'''
-
-    async def detect_damage(
-        self,
-        image_bytes: bytes,
-        vin: str,
-        view_tag: str,
-        image_width: int,
-        image_height: int
-    ) -> Optional[GeminiDetectionResult]:
-        """
-        Call Gemini 2.5 Flash to detect damage in image.
-        Returns parsed detection result or None on failure.
-        """
-        start_time = time.time()
-        status = "success"
+        self.system_instruction = self._get_system_instruction()
+        self.phase1_template = self._get_phase1_template()
+        self.phase2_template = self._get_phase2_template()
+        self.prompt_hash = self._compute_prompt_hash()
+        self.max_retries = 2
         
-        try:
-            image = Image.open(io.BytesIO(image_bytes))
-            
-            prompt = self.prompt_template.format(
-                vin=vin,
-                view_tag=view_tag
-            )
-            
-            response = await asyncio.wait_for(
-                self._call_gemini(image, prompt),
-                timeout=settings.gemini_timeout_s
-            )
-            
-            if not response or not response.text:
-                logger.error("Empty response from Gemini", vin=vin, view_tag=view_tag)
-                status = "empty_response"
-                return None
-            
-            result = self._parse_response(response.text, image_width, image_height)
-            
-            if result:
-                logger.info(
-                    "Gemini detection successful",
-                    vin=vin,
-                    view_tag=view_tag,
-                    detections_count=len(result.defects)
-                )
-            else:
-                status = "parse_failed"
-                
-            return result
-            
-        except asyncio.TimeoutError:
-            logger.error("Gemini API timeout", vin=vin, view_tag=view_tag)
-            status = "timeout"
-            return None
-        except Exception as e:
-            logger.error("Gemini API error", error=str(e), vin=vin, view_tag=view_tag)
-            status = "error"
-            return None
-        finally:
-            duration = time.time() - start_time
-            gemini_api_duration.labels(status=status).observe(duration)
+    def _get_system_instruction(self) -> str:
+        """Shared system instruction for both phases"""
+        return """You are a strict JSON generator. Return ONLY valid JSON that exactly matches the provided schema. No extra fields, no comments, no explanations. Classes must be one of the enumerated values. Bounding boxes must be normalized [xmin, ymin, xmax, ymax] with 0 ≤ xmin < xmax ≤ 1 and 0 ≤ ymin < ymax ≤ 1. If uncertain, exclude the detection."""
+    
+    def _get_phase1_template(self) -> str:
+        """Phase 1 (Propose) - recall-oriented candidate detection"""
+        defect_classes = [e.value for e in DefectClass]
+        
+        return f"""Be recall-oriented. Prefer including borderline defects rather than missing them.
+        
+Detect these exact classes only: {defect_classes}
 
-    async def _call_gemini(self, image: Image.Image, prompt: str):
-        """Make the actual Gemini API call asynchronously."""
+Return JSON matching this schema:
+{{
+  "defects": [
+    {{
+      "class": "scratch",
+      "confidence": 0.82,
+      "bbox_norm": [0.123, 0.456, 0.234, 0.489]
+    }}
+  ]
+}}
+
+Few-shot examples:
+
+Example 1 - Multi-defect:
+{{
+  "defects": [
+    {{
+      "class": "dent",
+      "confidence": 0.75,
+      "bbox_norm": [0.1, 0.3, 0.25, 0.5]
+    }},
+    {{
+      "class": "scratch",
+      "confidence": 0.68,
+      "bbox_norm": [0.6, 0.2, 0.85, 0.4]
+    }}
+  ]
+}}
+
+Example 2 - No defects:
+{{
+  "defects": []
+}}
+
+Only normalized boxes; confidence ∈ [0,1]. Drop anything not in the enum."""
+    
+    def _get_phase2_template(self) -> str:
+        """Phase 2 (Referee) - precision-oriented with panel and reasoning"""
+        panel_enum = [e.value for e in Panel]
+        
+        return f"""Be precision-oriented. Remove duplicates and low-confidence items.
+
+Panel enum: {panel_enum}
+Attach panel from the enum if reasonably inferable; else omit the key.
+
+Return JSON matching this schema:
+{{
+  "defects": [
+    {{
+      "class": "scratch",
+      "confidence": 0.78,
+      "bbox_norm": [0.123, 0.456, 0.234, 0.489],
+      "panel": "door_front_left",
+      "reasoning": "elongated linear abrasion crossing door seam",
+      "severity_proposed": "moderate"
+    }}
+  ]
+}}
+
+Few-shot examples:
+
+Example 1 - Confirmed defects:
+{{
+  "defects": [
+    {{
+      "class": "dent",
+      "confidence": 0.85,
+      "bbox_norm": [0.1, 0.3, 0.25, 0.5],
+      "panel": "door_front_left",
+      "reasoning": "circular depression with paint deformation",
+      "severity_proposed": "moderate"
+    }}
+  ]
+}}
+
+Example 2 - No confirmed defects:
+{{
+  "defects": []
+}}
+
+Propose severity_proposed, but final severity is determined by the service."""
+    
+    def _compute_prompt_hash(self) -> str:
+        """Compute deterministic hash of prompt templates and schemas"""
+        schema_examples = {
+            "phase1": {"defects": [{"class": "scratch", "confidence": 0.82, "bbox_norm": [0.123, 0.456, 0.234, 0.489]}]},
+            "phase2": {"defects": [{"class": "scratch", "confidence": 0.78, "bbox_norm": [0.123, 0.456, 0.234, 0.489], "panel": "door_front_left", "reasoning": "elongated linear abrasion crossing door seam", "severity_proposed": "moderate"}]}
+        }
+        
+        return compute_prompt_hash(
+            system_instruction=self.system_instruction,
+            phase1_template=self.phase1_template,
+            phase2_template=self.phase2_template,
+            defect_classes=[e.value for e in DefectClass],
+            panel_enum=[e.value for e in Panel],
+            severity_enum=[e.value for e in Severity],
+            schema_examples=schema_examples
+        )
+
+    async def propose(self, image_bytes: bytes) -> Optional[Phase1Response]:
+        """
+        Phase 1: Propose candidate defects with high recall.
+        
+        Args:
+            image_bytes: Raw image data
+            
+        Returns:
+            Phase1Response with candidate detections or None on failure
+        """
+        image = self._load_image(image_bytes)
+        if not image:
+            return None
+        
+        prompt = f"{self.system_instruction}\n\n{self.phase1_template}"
+        
+        for attempt in range(self.max_retries + 1):
+            start_time = time.time()
+            
+            try:
+                response = await asyncio.wait_for(
+                    self._call_gemini_api(image, prompt),
+                    timeout=settings.gemini_timeout_s
+                )
+                
+                if not response or not response.text:
+                    logger.warning(f"Empty response from Gemini Phase 1, attempt {attempt + 1}")
+                    continue
+                
+                # Parse and validate response
+                result = self._parse_phase1_response(response.text)
+                if result:
+                    duration = time.time() - start_time
+                    logger.info(f"Phase 1 success: {len(result.defects)} candidates ({duration:.2f}s)")
+                    return result
+                else:
+                    logger.warning(f"Failed to parse Phase 1 response, attempt {attempt + 1}")
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(0.5)  # Brief delay before retry
+                        
+            except asyncio.TimeoutError:
+                logger.error(f"Phase 1 timeout, attempt {attempt + 1}")
+            except Exception as e:
+                logger.error(f"Phase 1 error: {e}, attempt {attempt + 1}")
+        
+        # All retries failed
+        logger.error("Phase 1 failed after all retries")
+        return None
+    
+    async def referee(
+        self, 
+        image_bytes: bytes, 
+        cleaned_candidates: List[Dict[str, Any]], 
+        view_tag: ViewTag
+    ) -> Optional[Phase2Response]:
+        """
+        Phase 2: Referee - confirm/trim candidates and add panel/reasoning.
+        
+        Args:
+            image_bytes: Raw image data
+            cleaned_candidates: Heuristically cleaned Phase 1 candidates
+            view_tag: Current view for panel mapping hints
+            
+        Returns:
+            Phase2Response with confirmed detections or None on failure
+        """
+        image = self._load_image(image_bytes)
+        if not image:
+            return None
+        
+        # Build candidate context for Phase 2
+        candidate_context = self._format_candidates_for_phase2(cleaned_candidates)
+        panel_hints = self._get_panel_hints_for_view(view_tag)
+        
+        prompt = f"""{self.system_instruction}
+
+{self.phase2_template}
+
+View: {view_tag.value}
+Panel mapping hints for this view: {panel_hints}
+
+Candidate detections to review:
+{candidate_context}"""
+        
+        for attempt in range(self.max_retries + 1):
+            start_time = time.time()
+            
+            try:
+                response = await asyncio.wait_for(
+                    self._call_gemini_api(image, prompt),
+                    timeout=settings.gemini_timeout_s
+                )
+                
+                if not response or not response.text:
+                    logger.warning(f"Empty response from Gemini Phase 2, attempt {attempt + 1}")
+                    continue
+                
+                # Parse and validate response
+                result = self._parse_phase2_response(response.text)
+                if result:
+                    duration = time.time() - start_time
+                    logger.info(f"Phase 2 success: {len(result.defects)} confirmed ({duration:.2f}s)")
+                    return result
+                else:
+                    logger.warning(f"Failed to parse Phase 2 response, attempt {attempt + 1}")
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(0.5)  # Brief delay before retry
+                        
+            except asyncio.TimeoutError:
+                logger.error(f"Phase 2 timeout, attempt {attempt + 1}")
+            except Exception as e:
+                logger.error(f"Phase 2 error: {e}, attempt {attempt + 1}")
+        
+        # All retries failed - return empty result to avoid blocking pipeline
+        logger.error("Phase 2 failed after all retries, returning empty result")
+        return Phase2Response(defects=[])
+
+    def _load_image(self, image_bytes: bytes) -> Optional[Image.Image]:
+        """Load and validate image from bytes"""
+        try:
+            return Image.open(BytesIO(image_bytes))
+        except Exception as e:
+            logger.error(f"Failed to load image: {e}")
+            return None
+    
+    async def _call_gemini_api(self, image: Image.Image, prompt: str):
+        """Make async Gemini API call"""
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(
             None,
             lambda: self.model.generate_content([prompt, image])
         )
-
-    def _parse_response(
-        self,
-        response_text: str,
-        image_width: int,
-        image_height: int
-    ) -> Optional[GeminiDetectionResult]:
-        """Parse Gemini JSON response with robust error handling."""
-        
-        # Try to extract JSON from response
-        json_text = self._extract_json(response_text)
+    
+    def _parse_phase1_response(self, response_text: str) -> Optional[Phase1Response]:
+        """Parse Phase 1 JSON response with strict validation"""
+        json_text = self._extract_json_from_response(response_text)
         if not json_text:
+            logger.warning("No JSON found in Phase 1 response")
             return None
         
         try:
             data = json.loads(json_text)
             
-            # Validate required fields
-            if "image_width" not in data or "image_height" not in data:
-                data["image_width"] = image_width
-                data["image_height"] = image_height
-            
-            if "reasoning_image" not in data:
-                data["reasoning_image"] = "analysis completed"
-            
+            # Validate schema
             if "defects" not in data:
-                data["defects"] = []
+                logger.warning("Missing 'defects' field in Phase 1 response")
+                return None
             
-            # Validate defects structure
-            validated_defects = []
-            for defect in data.get("defects", []):
-                if self._validate_defect(defect):
-                    validated_defects.append(defect)
+            # Validate each defect
+            valid_defects = []
+            for defect_data in data["defects"]:
+                try:
+                    defect = Phase1Defect(**defect_data)
+                    valid_defects.append(defect)
+                except Exception as e:
+                    logger.warning(f"Invalid Phase 1 defect: {e}")
+                    # Skip invalid defects but continue processing
+                    continue
             
-            data["defects"] = validated_defects
-            
-            return GeminiDetectionResult(**data)
+            return Phase1Response(defects=valid_defects)
             
         except json.JSONDecodeError as e:
-            logger.error("JSON decode error", error=str(e), response=json_text[:200])
+            logger.error(f"Phase 1 JSON parse error: {e}")
             return None
         except Exception as e:
-            logger.error("Response parsing error", error=str(e), response=json_text[:200])
+            logger.error(f"Phase 1 validation error: {e}")
             return None
-
-    def _extract_json(self, text: str) -> Optional[str]:
-        """Extract JSON from potentially mixed content."""
-        # Try to find JSON block
+    
+    def _parse_phase2_response(self, response_text: str) -> Optional[Phase2Response]:
+        """Parse Phase 2 JSON response with strict validation"""
+        json_text = self._extract_json_from_response(response_text)
+        if not json_text:
+            logger.warning("No JSON found in Phase 2 response")
+            return None
+        
+        try:
+            data = json.loads(json_text)
+            
+            # Validate schema
+            if "defects" not in data:
+                logger.warning("Missing 'defects' field in Phase 2 response")
+                return None
+            
+            # Validate each defect
+            valid_defects = []
+            for defect_data in data["defects"]:
+                try:
+                    defect = Phase2Defect(**defect_data)
+                    valid_defects.append(defect)
+                except Exception as e:
+                    logger.warning(f"Invalid Phase 2 defect: {e}")
+                    # Skip invalid defects but continue processing
+                    continue
+            
+            return Phase2Response(defects=valid_defects)
+            
+        except json.JSONDecodeError as e:
+            logger.error(f"Phase 2 JSON parse error: {e}")
+            return None
+        except Exception as e:
+            logger.error(f"Phase 2 validation error: {e}")
+            return None
+    
+    def _extract_json_from_response(self, text: str) -> Optional[str]:
+        """Extract JSON from potentially mixed response content"""
         text = text.strip()
         
-        # Remove markdown code blocks if present
+        # Remove markdown code blocks
         if text.startswith("```json"):
             text = text[7:]
         if text.startswith("```"):
@@ -195,7 +355,7 @@ If none: {"image_width":W,"image_height":H,"defects":[],"reasoning_image":"no cl
         if text.endswith("```"):
             text = text[:-3]
         
-        # Find JSON-like content
+        # Find JSON object
         start = text.find('{')
         if start == -1:
             return None
@@ -211,35 +371,40 @@ If none: {"image_width":W,"image_height":H,"defects":[],"reasoning_image":"no cl
                     return text[start:i+1]
         
         return None
-
-    def _validate_defect(self, defect: Dict[str, Any]) -> bool:
-        """Validate individual defect structure."""
-        required_fields = ["class", "confidence", "bbox", "severity", "panel", "reasoning"]
+    
+    def _format_candidates_for_phase2(self, candidates: List[Dict[str, Any]]) -> str:
+        """Format cleaned candidates for Phase 2 context"""
+        if not candidates:
+            return "No candidates to review."
         
-        if not all(field in defect for field in required_fields):
-            return False
+        formatted = []
+        for i, candidate in enumerate(candidates):
+            formatted.append(
+                f"{i+1}. {candidate['class']} (conf: {candidate['confidence']:.2f}, "
+                f"bbox: {candidate['bbox_norm']})"
+            )
         
-        # Validate bbox format
-        bbox = defect.get("bbox", [])
-        if not isinstance(bbox, list) or len(bbox) != 4:
-            return False
+        return "\n".join(formatted)
+    
+    def _get_panel_hints_for_view(self, view_tag: ViewTag) -> str:
+        """Get panel mapping hints for specific view"""
+        panel_hints = {
+            ViewTag.FRONT_LEFT: ["door_front_left", "fender_front_left", "bumper_front", "glass_left"],
+            ViewTag.FRONT_RIGHT: ["door_front_right", "fender_front_right", "bumper_front", "glass_right"],
+            ViewTag.SIDE_LEFT: ["door_front_left", "door_rear_left", "rocker_left", "glass_left"],
+            ViewTag.SIDE_RIGHT: ["door_front_right", "door_rear_right", "rocker_right", "glass_right"],
+            ViewTag.REAR: ["bumper_rear", "trunk", "glass_rear", "camera_rear"],
+        }
         
-        if not all(isinstance(x, (int, float)) and x >= 0 for x in bbox[:2]):
-            return False
-        
-        if not all(isinstance(x, (int, float)) and x > 0 for x in bbox[2:]):
-            return False
-        
-        # Validate confidence
-        confidence = defect.get("confidence")
-        if not isinstance(confidence, (int, float)) or not (0 <= confidence <= 1):
-            return False
-        
-        return True
-
+        return ", ".join(panel_hints.get(view_tag, []))
+    
     def get_model_version(self) -> Dict[str, str]:
-        """Return model version information."""
+        """Return model version with prompt hash"""
         return {
             "name": settings.gemini_model,
             "prompt_hash": self.prompt_hash
         }
+
+
+# Global client instance
+gemini_client = GeminiTwoPhaseClient()

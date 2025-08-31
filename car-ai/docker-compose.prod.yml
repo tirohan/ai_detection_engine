@@ -1,0 +1,170 @@
+version: '3.8'
+
+# Production Docker Compose configuration
+# Use with: docker-compose -f docker-compose.yml -f docker-compose.prod.yml up
+
+services:
+  # Override car-ai service for production
+  car-ai:
+    build:
+      context: .
+      target: production
+    environment:
+      - APP_ENV=production
+      - MONGO_URI=mongodb://mongo:27017
+      - MONGO_DB=car_ai_prod
+      - OFFLINE_REPO_DIR=/app/data/offline_repo
+      # Set these via environment or .env file:
+      # - GEMINI_API_KEY=your_actual_api_key
+      # - JWT_SECRET=your_production_jwt_secret
+      # - JWT_JWKS_URL=https://your-auth-server/.well-known/jwks.json
+    volumes:
+      # Remove source code mounts in production
+      - offline_data:/app/data/offline_repo
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 4G
+        reservations:
+          cpus: '1.0'
+          memory: 2G
+      replicas: 2
+    
+  # Production MongoDB with authentication
+  mongo:
+    environment:
+      - MONGO_INITDB_DATABASE=car_ai_prod
+      - MONGO_INITDB_ROOT_USERNAME=admin
+      - MONGO_INITDB_ROOT_PASSWORD=${MONGO_ROOT_PASSWORD}
+    ports:
+      - "127.0.0.1:27017:27017"  # Only bind to localhost
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0' 
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+
+  # Redis with persistence
+  redis:
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD}
+    ports:
+      - "127.0.0.1:6379:6379"  # Only bind to localhost
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+
+  # Prometheus with longer retention
+  prometheus:
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=30d'  # 30 days retention
+      - '--web.enable-lifecycle'
+      - '--web.external-url=http://your-domain.com/prometheus'
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 1G
+
+  # Grafana with security settings
+  grafana:
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}
+      - GF_SECURITY_SECRET_KEY=${GRAFANA_SECRET_KEY}
+      - GF_SERVER_ROOT_URL=http://your-domain.com/grafana
+      - GF_SERVER_SERVE_FROM_SUB_PATH=true
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+
+  # Production Nginx with SSL
+  nginx:
+    volumes:
+      - ./config/nginx.prod.conf:/etc/nginx/nginx.conf:ro
+      - ./config/ssl:/etc/nginx/ssl:ro
+      - /var/log/nginx:/var/log/nginx  # Persistent logs
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+
+  # Log aggregation (optional)
+  # loki:
+  #   image: grafana/loki:2.9.0
+  #   ports:
+  #     - "3100:3100"
+  #   command: -config.file=/etc/loki/local-config.yaml
+  #   volumes:
+  #     - loki_data:/loki
+  #   restart: always
+
+  # Backup service (optional)
+  # backup:
+  #   image: mongo:7.0
+  #   volumes:
+  #     - mongo_data:/data/db:ro
+  #     - ./backups:/backups
+  #   command: >
+  #     bash -c "
+  #       while true; do
+  #         mongodump --host mongo:27017 --db car_ai_prod --out /backups/\$$(date +%Y%m%d_%H%M%S)
+  #         find /backups -type d -mtime +7 -exec rm -rf {} +
+  #         sleep 86400
+  #       done
+  #     "
+  #   depends_on:
+  #     - mongo
+  #   restart: always
+
+# Production volumes with better performance
+volumes:
+  mongo_data:
+    driver: local
+    driver_opts:
+      type: none
+      device: /opt/car-ai/data/mongo
+      o: bind
+  redis_data:
+    driver: local  
+    driver_opts:
+      type: none
+      device: /opt/car-ai/data/redis
+      o: bind
+  offline_data:
+    driver: local
+    driver_opts:
+      type: none
+      device: /opt/car-ai/data/offline_repo
+      o: bind
+  prometheus_data:
+    driver: local
+    driver_opts:
+      type: none
+      device: /opt/car-ai/data/prometheus
+      o: bind
+  grafana_data:
+    driver: local
+    driver_opts:
+      type: none
+      device: /opt/car-ai/data/grafana
+      o: bind
+  # loki_data:
+  #   driver: local

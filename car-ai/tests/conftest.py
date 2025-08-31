@@ -1,11 +1,18 @@
-import pytest
-import asyncio
-from motor.motor_asyncio import AsyncIOMotorClient
-from httpx import AsyncClient
 import os
+import asyncio
+import pytest
+import tempfile
+from pathlib import Path
+from typing import Dict, Any
+from unittest.mock import AsyncMock, Mock
+
+from fastapi.testclient import TestClient
+from httpx import AsyncClient
+from motor.motor_asyncio import AsyncIOMotorClient
+
 from app.main import app
-from app.deps import db_manager
 from app.config import settings
+from app.models.mongo import MongoConnection
 
 
 @pytest.fixture(scope="session")
@@ -16,120 +23,170 @@ def event_loop():
     loop.close()
 
 
-@pytest.fixture(scope="session")
-async def test_db():
-    """Setup test database."""
-    # Use test database
-    test_db_name = f"{settings.mongo_db}_test"
-    client = AsyncIOMotorClient(settings.mongo_uri)
-    db = client[test_db_name]
-    
-    # Clear database before tests
-    await db.drop_collection("users")
-    await db.drop_collection("inspections")
-    await db.fs.files.drop()
-    await db.fs.chunks.drop()
-    
-    yield db
-    
-    # Cleanup after tests
-    await db.drop_collection("users")
-    await db.drop_collection("inspections") 
-    await db.fs.files.drop()
-    await db.fs.chunks.drop()
-    client.close()
+@pytest.fixture
+def client():
+    """FastAPI test client."""
+    return TestClient(app)
 
 
 @pytest.fixture
-async def client(test_db):
-    """Create test client with database override."""
-    
-    # Override database dependency
-    async def override_get_database():
-        return test_db
-    
-    app.dependency_overrides[db_manager.database] = override_get_database
-    
+async def async_client():
+    """Async FastAPI test client."""
     async with AsyncClient(app=app, base_url="http://test") as ac:
         yield ac
-    
-    # Clear overrides
-    app.dependency_overrides.clear()
 
 
 @pytest.fixture
-async def test_user():
-    """Create test JWT token for testing."""
-    from app.utils.jwt_utils import create_user_token
-    from bson import ObjectId
+def temp_offline_repo():
+    """Temporary offline repository for testing."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        original_repo_dir = settings.offline_repo_dir
+        settings.offline_repo_dir = temp_dir
+        yield Path(temp_dir)
+        settings.offline_repo_dir = original_repo_dir
+
+
+@pytest.fixture
+def mock_mongo_connection():
+    """Mock MongoDB connection."""
+    mock_conn = Mock()
+    mock_conn.db = Mock()
+    mock_conn.connect = AsyncMock()
+    mock_conn.disconnect = AsyncMock()
+    return mock_conn
+
+
+@pytest.fixture
+def mock_gridfs_bucket():
+    """Mock GridFS bucket."""
+    mock_bucket = Mock()
+    mock_bucket.upload_from_stream = AsyncMock(return_value="test_file_id")
+    mock_bucket.open_download_stream = AsyncMock()
+    return mock_bucket
+
+
+@pytest.fixture
+def valid_jwt_token():
+    """Valid JWT token for testing."""
+    import jwt
+    from datetime import datetime, timedelta
     
-    # Create a mock user ID and email for testing
-    mock_user_id = ObjectId()
-    mock_email = "test@example.com"
-    
-    # Generate JWT token directly
-    token = create_user_token(mock_user_id, mock_email)
-    
-    return {
-        "token": token,
-        "headers": {"Authorization": f"Bearer {token}"},
-        "email": mock_email,
-        "user_id": str(mock_user_id)
+    payload = {
+        "sub": "test_user",
+        "scopes": ["inspections:write", "inspections:read"],
+        "exp": datetime.utcnow() + timedelta(hours=1)
     }
+    
+    # Use test secret if available, otherwise use a test key
+    secret = getattr(settings, 'jwt_secret', 'test_secret_key')
+    token = jwt.encode(payload, secret, algorithm="HS256")
+    
+    return f"Bearer {token}"
 
 
 @pytest.fixture
 def sample_image_bytes():
-    """Generate sample image bytes for testing."""
-    from PIL import Image
-    import io
-    
-    # Create a simple test image
-    img = Image.new('RGB', (800, 600), color='white')
-    
-    # Add some simple patterns to simulate damage
-    from PIL import ImageDraw
-    draw = ImageDraw.Draw(img)
-    
-    # Draw a rectangle (simulating a scratch)
-    draw.rectangle([100, 100, 300, 120], fill='red')
-    
-    # Draw a circle (simulating a dent)
-    draw.ellipse([400, 200, 450, 250], fill='blue')
-    
-    # Convert to bytes
-    buffer = io.BytesIO()
-    img.save(buffer, format='JPEG')
-    return buffer.getvalue()
+    """Sample JPEG image bytes for testing."""
+    # Minimal valid JPEG header
+    jpeg_header = bytes([
+        0xFF, 0xD8, 0xFF, 0xE0,  # JPEG SOI + APP0
+        0x00, 0x10,  # APP0 length
+        0x4A, 0x46, 0x49, 0x46, 0x00,  # "JFIF\0"
+        0x01, 0x01,  # Version 1.1
+        0x01,  # Units (inches)
+        0x00, 0x48, 0x00, 0x48,  # X/Y density (72 DPI)
+        0x00, 0x00,  # Thumbnail width/height
+        0xFF, 0xD9  # JPEG EOI
+    ])
+    return jpeg_header
 
 
 @pytest.fixture
-def sample_vin():
-    """Sample VIN for testing."""
-    return "1HGCM82633A004352"
-
-
-@pytest.fixture
-def required_view_tags():
-    """Required view tags for testing."""
-    return ["front_left", "front_right", "side_left", "side_right", "rear"]
-
-
-@pytest.fixture
-def mock_gemini_response():
-    """Mock Gemini API response."""
+def sample_detection_images():
+    """Dictionary of sample images for all view tags."""
+    jpeg_bytes = bytes([
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00,
+        0x01, 0x01, 0x01, 0x00, 0x48, 0x00, 0x48, 0x00, 0x00, 0xFF, 0xD9
+    ])
+    
     return {
-        "image_width": 800,
-        "image_height": 600,
-        "defects": [
+        "front_left": jpeg_bytes,
+        "front_right": jpeg_bytes,
+        "side_left": jpeg_bytes,
+        "side_right": jpeg_bytes,
+        "rear": jpeg_bytes
+    }
+
+
+@pytest.fixture
+def mock_gemini_client():
+    """Mock Gemini client for testing."""
+    mock_client = Mock()
+    
+    # Mock Phase 1 response
+    mock_client.propose = AsyncMock(return_value={
+        "candidates": [
             {
-                "class": "scratch",
-                "confidence": 0.85,
-                "bbox": [100, 100, 200, 20],
-                "severity": "moderate",
-                "panel": "door_front_left",
-                "reasoning": "linear groove visible in paint"
+                "bbox_norm": {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2},
+                "defect_class": "dent",
+                "confidence": 0.85
+            }
+        ]
+    })
+    
+    # Mock Phase 2 response  
+    mock_client.referee = AsyncMock(return_value={
+        "confirmed_detections": [
+            {
+                "bbox_norm": {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2},
+                "defect_class": "dent",
+                "confidence": 0.92,
+                "panel": "front_bumper",
+                "reasoning": "Clear dent visible in front bumper area"
+            }
+        ]
+    })
+    
+    mock_client.get_model_version = Mock(return_value={
+        "name": "gemini-2.5-flash",
+        "version": "test-version"
+    })
+    
+    return mock_client
+
+
+@pytest.fixture
+def sample_manifest():
+    """Sample inspection manifest for testing."""
+    return {
+        "inspection_id": "test-inspection-123",
+        "vin": "1HGBH41JXMN109186",
+        "user_id": "test_user",
+        "request_hash": "test_hash_123",
+        "model_version": {"name": "gemini-2.5-flash", "version": "test"},
+        "views": [
+            {
+                "view_tag": "front_left",
+                "original_path": "front_left_original.jpg",
+                "annotated_path": "front_left_annotated.jpg",
+                "defects": [],
+                "metadata": {"width": 800, "height": 600},
+                "hashes": {"phash": "abcd1234", "dhash": "efgh5678"}
             }
         ],
-        "reasoning_image": "moderate scratch detected on door"
+        "summary": {
+            "total_defects": 1,
+            "severity": "minor",
+            "estimated_cost": 150.0,
+            "confidence": 0.92
+        },
+        "processing": {
+            "total_duration_ms": 1500,
+            "phase1_duration_ms": 800,
+            "phase2_duration_ms": 700,
+            "gemini_calls": 6
+        },
+        "created_at": "2024-01-01T10:00:00Z",
+        "storage_mode": "offline",
+        "synced_to_mongo": False
     }

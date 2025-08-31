@@ -1,255 +1,288 @@
-from typing import List, Dict, Any, Tuple
-from ..services.gemini_client import GeminiClient
-from ..schemas.inspections import DetectionResult, GeminiDetectionResult
-from ..models.enums import Severity, DEFECT_CLASSES
-from ..utils.logging import get_logger
-from ..telemetry import detection_count
 import asyncio
+import logging
+import time
+from datetime import datetime
+from typing import List, Dict, Any, Tuple, Optional
 
+from ..schemas.enums import ViewTag, DefectClass, Severity, Panel
+from ..schemas.detection import Defect, BoundingBoxNorm, ProcessingStats, Phase1Response, Phase2Response
+from ..schemas.inspections import InspectionSummary
+from ..services.gemini_client import gemini_client
+from ..services.severity_scorer import severity_scorer
+from ..services.overlay_service import overlay_service
+from ..utils.nms import apply_heuristic_validation, convert_phase1_to_dict
+from ..utils.imaging import process_image
 
-logger = get_logger(__name__)
+logger = logging.getLogger(__name__)
 
 
 class DetectionService:
+    """
+    Main detection service implementing two-phase VLM detection with heuristic validation.
+    
+    Pipeline:
+    1. Process images (resize, strip EXIF, compute hashes)
+    2. Phase 1 - Gemini Propose: over-recall candidate boxes
+    3. Heuristic Clean: clip, size filter, NMS, confidence floor
+    4. Phase 2 - Gemini Referee: confirm/trim boxes + panel/reasoning
+    5. Deterministic Severity: override Gemini's proposed severity
+    6. Create overlays and final results
+    """
+    
     def __init__(self):
-        self.gemini_client = GeminiClient()
+        pass
     
-    async def process_images(
+    async def detect_damage(
         self,
-        images_data: List[Dict[str, Any]],
+        image_uploads: Dict[ViewTag, bytes],  # view_tag -> image_bytes
         vin: str
-    ) -> Tuple[List[DetectionResult], Dict[str, Any], str]:
+    ) -> Tuple[List[Dict[str, Any]], InspectionSummary, ProcessingStats]:
         """
-        Process all images for damage detection.
-        Returns: (detection_results, summary, reasoning_overall)
-        """
-        detection_results = []
-        all_detections = []
+        Complete two-phase detection pipeline for all view images.
         
-        # Process images concurrently
-        tasks = []
-        for image_data in images_data:
-            task = self._process_single_image(
-                image_data["image_bytes"],
-                image_data["view_tag"],
-                image_data["width"],
-                image_data["height"],
-                vin
-            )
-            tasks.append(task)
-        
-        gemini_results = await asyncio.gather(*tasks, return_exceptions=True)
-        
-        # Build detection results
-        for i, (image_data, gemini_result) in enumerate(zip(images_data, gemini_results)):
-            if isinstance(gemini_result, Exception):
-                logger.error(
-                    "Image processing failed",
-                    view_tag=image_data["view_tag"],
-                    error=str(gemini_result)
-                )
-                # Create empty result for failed detection
-                detection_result = DetectionResult(
-                    view_tag=image_data["view_tag"],
-                    image_width=image_data["width"],
-                    image_height=image_data["height"],
-                    defects=[],
-                    reasoning_image="detection failed",
-                    damage_severity=Severity.NONE,
-                    overall_report="Image processing failed."
-                )
-            else:
-                detection_result = self._create_detection_result(
-                    gemini_result,
-                    image_data["view_tag"],
-                    image_data["width"],
-                    image_data["height"]
-                )
-                all_detections.extend(detection_result.defects)
+        Args:
+            image_uploads: Mapping of view tags to raw image bytes
+            vin: Vehicle identification number
             
-            detection_results.append(detection_result)
+        Returns:
+            Tuple of (view_results, summary, processing_stats)
+        """
+        start_time = time.time()
+        gemini_timings = []
         
-        # Create summary and overall reasoning
-        summary = self._create_summary(all_detections)
-        reasoning_overall = self._create_reasoning_overall(detection_results, vin)
+        # Step 1: Process all images (parallel)
+        logger.info(f"Processing {len(image_uploads)} images for VIN {vin}")
         
-        return detection_results, summary, reasoning_overall
-    
-    async def _process_single_image(
-        self,
-        image_bytes: bytes,
-        view_tag: str,
-        width: int,
-        height: int,
-        vin: str
-    ) -> GeminiDetectionResult:
-        """Process a single image through Gemini."""
-        result = await self.gemini_client.detect_damage(
-            image_bytes, vin, view_tag, width, height
-        )
+        processed_images = {}
+        process_tasks = []
         
-        if result is None:
-            # Return empty result on failure
-            return GeminiDetectionResult(
-                image_width=width,
-                image_height=height,
-                defects=[],
-                reasoning_image="detection failed"
+        for view_tag, image_bytes in image_uploads.items():
+            task = self._process_single_image(image_bytes, view_tag.value)
+            process_tasks.append((view_tag, task))
+        
+        # Wait for all image processing
+        for view_tag, task in process_tasks:
+            try:
+                processed_data = await task
+                processed_images[view_tag] = processed_data
+            except Exception as e:
+                logger.error(f"Failed to process image {view_tag}: {e}")
+                # Skip failed images - could also create empty results
+                continue
+        
+        if not processed_images:
+            raise ValueError("No images were successfully processed")
+        
+        # Step 2: Two-phase detection (parallel per image)
+        detection_tasks = []
+        for view_tag, processed_data in processed_images.items():
+            task = self._two_phase_detection(
+                processed_data["processed_bytes"], 
+                view_tag,
+                processed_data["final_info"]["width"],
+                processed_data["final_info"]["height"]
             )
+            detection_tasks.append((view_tag, processed_data, task))
         
-        return result
-    
-    def _create_detection_result(
-        self,
-        gemini_result: GeminiDetectionResult,
-        view_tag: str,
-        width: int,
-        height: int
-    ) -> DetectionResult:
-        """Create detection result with per-image aggregations."""
+        # Execute detection tasks
+        view_results = []
+        all_defects = []
         
-        # Record detection metrics
-        for defect in gemini_result.defects:
-            detection_count.labels(
-                status="detected",
-                defect_class=defect.class_name.value
-            ).inc()
+        for view_tag, processed_data, task in detection_tasks:
+            try:
+                defects, phase_timings = await task
+                gemini_timings.extend(phase_timings)
+                
+                # Step 3: Create overlay
+                overlay_start = time.time()
+                annotated_bytes = overlay_service.create_annotated_image(
+                    processed_data["processed_bytes"], defects, view_tag.value
+                )
+                overlay_ms = int((time.time() - overlay_start) * 1000)
+                
+                # Build view result
+                view_result = {
+                    "view_tag": view_tag.value,
+                    "width": processed_data["final_info"]["width"],
+                    "height": processed_data["final_info"]["height"],
+                    "original_bytes": processed_data["processed_bytes"],
+                    "annotated_bytes": annotated_bytes,
+                    "metadata": {
+                        "hashes": {
+                            "md5": processed_data["md5"],
+                            "phash": processed_data["phash"]
+                        },
+                        "width": processed_data["final_info"]["width"],
+                        "height": processed_data["final_info"]["height"],
+                    },
+                    "defects": [self._defect_to_dict(d) for d in defects]
+                }
+                
+                view_results.append(view_result)
+                all_defects.extend(defects)
+                
+            except Exception as e:
+                logger.error(f"Detection failed for {view_tag}: {e}")
+                # Could create empty result here
+                continue
         
-        # Calculate per-image damage severity
-        damage_severity = self._calculate_damage_severity(gemini_result.defects)
+        # Step 4: Create summary
+        summary = self._create_inspection_summary(all_defects)
         
-        # Generate per-image overall report
-        overall_report = self._generate_overall_report(gemini_result.defects, view_tag)
-        
-        return DetectionResult(
-            view_tag=view_tag,
-            image_width=width,
-            image_height=height,
-            defects=gemini_result.defects,
-            reasoning_image=gemini_result.reasoning_image,
-            damage_severity=damage_severity,
-            overall_report=overall_report
+        # Step 5: Build processing stats
+        total_ms = int((time.time() - start_time) * 1000)
+        processing_stats = ProcessingStats(
+            total_ms=total_ms,
+            gemini_ms=gemini_timings,
+            overlay_ms=sum(overlay_ms for _, _, _ in detection_tasks),  # Simplified
+            storage_ms=0  # Will be filled by storage service
         )
+        
+        logger.info(f"Detection complete: {len(view_results)} views, {len(all_defects)} total defects, {total_ms}ms")
+        
+        return view_results, summary, processing_stats
     
-    def _calculate_damage_severity(self, defects: List[Any]) -> Severity:
-        """Calculate aggregate damage severity for an image."""
-        if not defects:
-            return Severity.NONE
-        
-        severities = [defect.severity for defect in defects]
-        
-        # Hierarchy: severe > moderate > minor
-        if Severity.SEVERE in severities:
-            return Severity.SEVERE
-        elif Severity.MODERATE in severities:
-            return Severity.MODERATE
-        elif Severity.MINOR in severities:
-            return Severity.MINOR
-        else:
-            return Severity.NONE
+    async def _process_single_image(self, image_bytes: bytes, view_tag: str) -> Dict[str, Any]:
+        """Process single image through imaging pipeline"""
+        try:
+            return await asyncio.get_event_loop().run_in_executor(
+                None, process_image, image_bytes, f"{view_tag}.jpg"
+            )
+        except Exception as e:
+            logger.error(f"Image processing failed for {view_tag}: {e}")
+            raise
     
-    def _generate_overall_report(self, defects: List[Any], view_tag: str) -> str:
-        """Generate per-image overall report (1-3 sentences)."""
-        if not defects:
-            return f"{view_tag.replace('_', ' ').title()} view shows no visible damage."
+    async def _two_phase_detection(
+        self, 
+        image_bytes: bytes, 
+        view_tag: ViewTag, 
+        width: int, 
+        height: int
+    ) -> Tuple[List[Defect], List[int]]:
+        """
+        Execute two-phase detection pipeline for a single image.
         
-        # Group by severity and panel
-        severe_defects = [d for d in defects if d.severity == Severity.SEVERE]
-        moderate_defects = [d for d in defects if d.severity == Severity.MODERATE]
-        minor_defects = [d for d in defects if d.severity == Severity.MINOR]
+        Returns:
+            (final_defects, gemini_timings_ms)
+        """
+        gemini_timings = []
         
-        view_display = view_tag.replace('_', '-').title()
-        reports = []
+        # Phase 1: Propose candidates
+        phase1_start = time.time()
+        phase1_response = await gemini_client.propose(image_bytes)
+        phase1_ms = int((time.time() - phase1_start) * 1000)
+        gemini_timings.append(phase1_ms)
         
-        if severe_defects:
-            severe_classes = [d.class_name.value.replace('_', ' ') for d in severe_defects]
-            panels = [d.panel.value.replace('_', ' ') for d in severe_defects]
-            reports.append(f"Severe {', '.join(set(severe_classes))} on {', '.join(set(panels))}.")
+        if not phase1_response or not phase1_response.defects:
+            logger.info(f"Phase 1 returned no candidates for {view_tag.value}")
+            return [], gemini_timings
         
-        if moderate_defects:
-            moderate_classes = [d.class_name.value.replace('_', ' ') for d in moderate_defects]
-            panels = [d.panel.value.replace('_', ' ') for d in moderate_defects]
-            reports.append(f"Moderate {', '.join(set(moderate_classes))} on {', '.join(set(panels))}.")
+        logger.debug(f"Phase 1: {len(phase1_response.defects)} candidates for {view_tag.value}")
         
-        if minor_defects and not severe_defects and not moderate_defects:
-            minor_classes = [d.class_name.value.replace('_', ' ') for d in minor_defects]
-            reports.append(f"Minor {', '.join(set(minor_classes))} visible.")
+        # Heuristic validation
+        phase1_dicts = convert_phase1_to_dict(phase1_response.defects)
+        cleaned_candidates = apply_heuristic_validation(phase1_dicts, width, height)
         
-        if not reports:
-            return f"{view_display} view processed successfully."
+        if not cleaned_candidates:
+            logger.info(f"Heuristic validation removed all candidates for {view_tag.value}")
+            return [], gemini_timings
         
-        result = f"{view_display} shows " + " ".join(reports)
+        logger.debug(f"Heuristic validation: {len(cleaned_candidates)} candidates remain for {view_tag.value}")
         
-        # Ensure it doesn't exceed length limits
-        if len(result) > 500:
-            result = result[:497] + "..."
+        # Phase 2: Referee
+        phase2_start = time.time()
+        phase2_response = await gemini_client.referee(image_bytes, cleaned_candidates, view_tag)
+        phase2_ms = int((time.time() - phase2_start) * 1000)
+        gemini_timings.append(phase2_ms)
         
-        return result
+        if not phase2_response or not phase2_response.defects:
+            logger.info(f"Phase 2 confirmed no defects for {view_tag.value}")
+            return [], gemini_timings
+        
+        logger.debug(f"Phase 2: {len(phase2_response.defects)} confirmed defects for {view_tag.value}")
+        
+        # Convert to final defects with deterministic severity
+        final_defects = []
+        for phase2_defect in phase2_response.defects:
+            # Convert to normalized bbox
+            bbox_norm = BoundingBoxNorm.from_list(phase2_defect.bbox_norm)
+            bbox_abs = bbox_norm.to_absolute(width, height)
+            
+            # Compute deterministic severity (override Gemini's proposal)
+            final_severity = severity_scorer.compute_severity(
+                defect_class=phase2_defect.class_,
+                bbox_norm=bbox_norm,
+                panel=phase2_defect.panel,
+                image_width=width,
+                image_height=height
+            )
+            
+            # Calculate area ratio for summary
+            area_ratio = (bbox_abs.area()) / (width * height)
+            
+            # Create final defect
+            final_defect = Defect(
+                class_=phase2_defect.class_,
+                confidence=phase2_defect.confidence,
+                bbox_norm=bbox_norm,
+                bbox_abs=bbox_abs,
+                panel=phase2_defect.panel,
+                reasoning=phase2_defect.reasoning,
+                severity_proposed=phase2_defect.severity_proposed,
+                severity_final=final_severity,
+                area_ratio=area_ratio
+            )
+            
+            final_defects.append(final_defect)
+        
+        logger.info(f"Final: {len(final_defects)} defects for {view_tag.value}")
+        return final_defects, gemini_timings
     
-    def _create_summary(self, all_detections: List[Any]) -> Dict[str, Any]:
-        """Create inspection-level summary."""
-        by_class = {defect_class: 0 for defect_class in DEFECT_CLASSES}
-        by_severity = {"minor": 0, "moderate": 0, "severe": 0}
-        
-        for defect in all_detections:
-            by_class[defect.class_name.value] += 1
-            by_severity[defect.severity.value] += 1
-        
+    def _defect_to_dict(self, defect: Defect) -> Dict[str, Any]:
+        """Convert Defect to dictionary for API response"""
         return {
-            "by_class": by_class,
-            "by_severity": by_severity
+            "class": defect.class_.value,
+            "confidence": defect.confidence,
+            "bbox_norm": defect.bbox_norm.to_list(),
+            "bbox_abs": [defect.bbox_abs.xmin, defect.bbox_abs.ymin, defect.bbox_abs.xmax, defect.bbox_abs.ymax],
+            "panel": defect.panel.value if defect.panel else None,
+            "reasoning": defect.reasoning,
+            "severity_proposed": defect.severity_proposed.value,
+            "severity_final": defect.severity_final.value,
+            "area_ratio": defect.area_ratio
         }
     
-    def _create_reasoning_overall(
-        self,
-        detection_results: List[DetectionResult],
-        vin: str
-    ) -> str:
-        """Create inspection-level reasoning summary (<= 40 words)."""
+    def _create_inspection_summary(self, all_defects: List[Defect]) -> InspectionSummary:
+        """Create inspection-level summary statistics"""
+        by_class = {}
+        by_severity = {}
+        per_panel = {}
         
-        # Collect all damage severities
-        severities = [result.damage_severity for result in detection_results]
+        for defect in all_defects:
+            # Count by class
+            class_key = defect.class_
+            by_class[class_key] = by_class.get(class_key, 0) + 1
+            
+            # Count by final severity
+            severity_key = defect.severity_final
+            by_severity[severity_key] = by_severity.get(severity_key, 0) + 1
+            
+            # Count by panel (if available)
+            if defect.panel:
+                panel_key = defect.panel
+                per_panel[panel_key] = per_panel.get(panel_key, 0) + 1
         
-        if all(sev == Severity.NONE for sev in severities):
-            return f"VIN {vin[:8]}... inspection complete: no damage detected across all views."
-        
-        # Find views with damage
-        damaged_views = [
-            result.view_tag.replace('_', '-') 
-            for result in detection_results 
-            if result.damage_severity != Severity.NONE
-        ]
-        
-        # Count by severity
-        severe_count = sum(1 for s in severities if s == Severity.SEVERE)
-        moderate_count = sum(1 for s in severities if s == Severity.MODERATE)
-        minor_count = sum(1 for s in severities if s == Severity.MINOR)
-        
-        # Build concise summary
-        damage_parts = []
-        if severe_count > 0:
-            damage_parts.append(f"{severe_count} severe")
-        if moderate_count > 0:
-            damage_parts.append(f"{moderate_count} moderate")
-        if minor_count > 0:
-            damage_parts.append(f"{minor_count} minor")
-        
-        damage_summary = ", ".join(damage_parts)
-        
-        if len(damaged_views) <= 2:
-            views_text = " and ".join(damaged_views)
-        else:
-            views_text = f"{len(damaged_views)} views"
-        
-        result = f"VIN {vin[:8]}... shows {damage_summary} damage in {views_text}."
-        
-        # Ensure within word limit
-        words = result.split()
-        if len(words) > 40:
-            result = " ".join(words[:37]) + "..."
-        
-        return result
+        return InspectionSummary(
+            by_class=by_class,
+            by_severity=by_severity,
+            per_panel=per_panel,
+            total_defects=len(all_defects)
+        )
     
     def get_model_version(self) -> Dict[str, str]:
-        """Get model version information."""
-        return self.gemini_client.get_model_version()
+        """Get model version information"""
+        return gemini_client.get_model_version()
+
+
+# Global detection service instance
+detection_service = DetectionService()

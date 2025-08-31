@@ -1,56 +1,73 @@
-from fastapi import HTTPException, Depends, status
+import logging
+from typing import Dict, Any, List
+from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from bson import ObjectId, errors as bson_errors
-from typing import Optional
-from .utils.jwt_utils import decode_access_token
-from .models.users import UserModel
-from .deps import get_database
 
+from .utils.jwt import jwt_auth
+from .config import settings
+
+logger = logging.getLogger(__name__)
 
 security = HTTPBearer()
 
 
-async def get_current_user(
+async def verify_jwt_token(
     credentials: HTTPAuthorizationCredentials = Depends(security),
-    db = Depends(get_database)
-) -> dict:
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+) -> Dict[str, Any]:
+    """
+    Verify JWT token and return payload.
     
-    if not credentials or not credentials.credentials:
-        raise credentials_exception
-    
-    payload = decode_access_token(credentials.credentials)
-    if payload is None:
-        raise credentials_exception
-    
-    user_id = payload.get("sub")
-    if user_id is None:
-        raise credentials_exception
-    
+    Validates:
+    - Token signature
+    - Issuer (iss) 
+    - Audience (aud)
+    - Expiration (exp)
+    - Not before (nbf)
+    """
     try:
-        user_object_id = ObjectId(user_id)
-    except (bson_errors.InvalidId, TypeError):
-        raise credentials_exception
-    
-    # For externally managed JWT tokens, we'll validate the token structure
-    # but not require user lookup in our database
-    email = payload.get("email")
-    if not email:
-        raise credentials_exception
-    
-    # Return minimal user info from JWT payload
-    user = {
-        "_id": user_object_id,
-        "email": email,
-        "is_active": True
-    }
-    
-    return user
+        token = credentials.credentials
+        payload = await jwt_auth.verify_token(token)
+        
+        if payload is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        
+        return payload
+        
+    except Exception as e:
+        logger.warning(f"Token verification failed: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
-async def get_current_user_id(current_user: dict = Depends(get_current_user)) -> ObjectId:
-    return current_user["_id"]
+def require_scopes(required_scopes: List[str]):
+    """
+    Dependency factory for scope-based authorization.
+    
+    Args:
+        required_scopes: List of required scopes
+        
+    Returns:
+        FastAPI dependency function
+    """
+    async def check_scopes(
+        token_data: Dict[str, Any] = Depends(verify_jwt_token)
+    ) -> Dict[str, Any]:
+        """Check if token has required scopes"""
+        
+        if not jwt_auth.verify_scopes(token_data, required_scopes):
+            missing_scopes = set(required_scopes) - set(token_data.get("scopes", []))
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Insufficient permissions. Missing scopes: {list(missing_scopes)}",
+            )
+        
+        return token_data
+    
+    return check_scopes
